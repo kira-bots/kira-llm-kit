@@ -752,7 +752,7 @@ class OpenAiCompatAdapter(
             // identify client UA and attach a stable session ID for routing and 98%-off prompt caching.
             if (!account.extraHeaders.containsKey(HttpHeaders.UserAgent)) header(HttpHeaders.UserAgent, OPENCODE_USER_AGENT)
             if (!account.extraHeaders.containsKey(OPENCODE_SESSION_HEADER)) {
-                header(OPENCODE_SESSION_HEADER, sessionId?.takeIf { it.isNotBlank() } ?: "kira-${account.id.value}")
+                header(OPENCODE_SESSION_HEADER, sessionId?.takeIf { it.isNotBlank() } ?: "kira-${account.id}")
             }
         }
         account.extraHeaders.forEach { (k, v) -> header(k, v) }
