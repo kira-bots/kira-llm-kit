@@ -35,15 +35,16 @@ class LlmCoreTest {
 
     @Test
     fun strictJsonSchemaAndPrefixSplitterWork() {
-        val schema = StrictJsonSchema.normalize(
+        val valid = StrictJsonSchema.accepts(
             buildJsonObject {
                 put("type", "object")
+                put("additionalProperties", false)
                 put("properties", buildJsonObject { put("q", buildJsonObject { put("type", "string") }) })
             },
         )
-        assertNotNull(schema["additionalProperties"])
-        val split = PromptPrefixSplitter.split("Static instructions\n<!-- dynamic -->\nDynamic tail")
-        assertTrue(split.staticPrefix.isNotEmpty())
+        assertTrue(valid)
+        val (stable, _) = PromptPrefixSplitter.splitVolatileSystemSuffix("Static instructions")
+        assertEquals("Static instructions", stable)
     }
 
     @Test

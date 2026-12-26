@@ -368,3 +368,10 @@ data class EmbedResult(
     val modelId: String,
     val usage: TokenUsage = TokenUsage(),
 )
+
+data class ResolvedRoute(
+    val route: ProviderRoute,
+    val account: ProviderAccount,
+    val capabilities: CapabilitySet,
+    val pricing: ModelPricing?,
+)
