@@ -130,7 +130,7 @@ class GeminiAdapter(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            LlmResult.Failure(t.toLlmError())
+            LlmResult.Failure(httpProvider.mapThrowable(t))
         }
     }
 
@@ -193,7 +193,7 @@ class GeminiAdapter(
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                send(InferenceEvent.Failed(t.toLlmError()))
+                send(InferenceEvent.Failed(httpProvider.mapThrowable(t)))
             }
             return@channelFlow
         }
@@ -363,7 +363,7 @@ class GeminiAdapter(
             throw e
         } catch (t: Throwable) {
             logger.error("GeminiAdapter", "stream exception model=${request.route.modelId}", t)
-            send(InferenceEvent.Failed(t.toLlmError()))
+            send(InferenceEvent.Failed(httpProvider.mapThrowable(t)))
         }
     }
 
@@ -422,7 +422,7 @@ class GeminiAdapter(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            LlmResult.Failure(t.toLlmError())
+            LlmResult.Failure(httpProvider.mapThrowable(t))
         }
     }
 
@@ -484,7 +484,7 @@ class GeminiAdapter(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            LlmResult.Failure(t.toLlmError())
+            LlmResult.Failure(httpProvider.mapThrowable(t))
         }
     }
 
@@ -869,6 +869,7 @@ class GeminiAdapter(
 class GeminiAudioTranscription(
     private val httpProvider: LlmHttpProvider,
     private val credentials: CredentialResolver,
+    private val logger: LlmLogger = LlmLogger.NoOp,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -959,7 +960,7 @@ class GeminiAudioTranscription(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            LlmResult.Failure(t.toLlmError())
+            LlmResult.Failure(httpProvider.mapThrowable(t))
         }
     }
 }

@@ -82,7 +82,7 @@ class OpenAiResponsesAdapter(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            LlmResult.Failure(t.toLlmError())
+            LlmResult.Failure(httpProvider.mapThrowable(t))
         }
     }
 
@@ -236,7 +236,7 @@ class OpenAiResponsesAdapter(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            send(InferenceEvent.Failed(t.toLlmError()))
+            send(InferenceEvent.Failed(httpProvider.mapThrowable(t)))
         }
     }
 
@@ -283,7 +283,7 @@ class OpenAiResponsesAdapter(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            LlmResult.Failure(t.toLlmError())
+            LlmResult.Failure(httpProvider.mapThrowable(t))
         }
     }
 
@@ -532,7 +532,7 @@ class OpenAiTranscription(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            LlmResult.Failure(t.toLlmError())
+            LlmResult.Failure(httpProvider.mapThrowable(t))
         }
     }
 }
@@ -596,7 +596,7 @@ class OpenAiRealtimeSecrets(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            LlmResult.Failure(t.toLlmError())
+            LlmResult.Failure(httpProvider.mapThrowable(t))
         }
     }
 }

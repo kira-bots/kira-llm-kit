@@ -150,7 +150,7 @@ class OpenAiCompatAdapter(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            LlmResult.Failure(t.toLlmError())
+            LlmResult.Failure(httpProvider.mapThrowable(t))
         }
     }
 
@@ -309,7 +309,7 @@ class OpenAiCompatAdapter(
             throw e
         } catch (t: Throwable) {
             logger.error("OpenAiCompat", "stream exception model=${request.route.modelId}", t)
-            send(InferenceEvent.Failed(t.toLlmError()))
+            send(InferenceEvent.Failed(httpProvider.mapThrowable(t)))
         }
     }
 
@@ -355,7 +355,7 @@ class OpenAiCompatAdapter(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            LlmResult.Failure(t.toLlmError())
+            LlmResult.Failure(httpProvider.mapThrowable(t))
         }
     }
 
@@ -416,7 +416,7 @@ class OpenAiCompatAdapter(
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            LlmResult.Failure(t.toLlmError())
+            LlmResult.Failure(httpProvider.mapThrowable(t))
         }
     }
 

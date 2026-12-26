@@ -40,6 +40,7 @@ class LlmCoreTest {
                 put("type", "object")
                 put("additionalProperties", false)
                 put("properties", buildJsonObject { put("q", buildJsonObject { put("type", "string") }) })
+                put("required", kotlinx.serialization.json.buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("q")) })
             },
         )
         assertTrue(valid)

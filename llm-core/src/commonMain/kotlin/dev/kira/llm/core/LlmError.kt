@@ -39,6 +39,11 @@ sealed interface LlmError {
         override val messageKey: String = "error.provider_unavailable"
     }
 
+    data class Policy(override val detail: String? = null) : LlmError {
+        override val retryable: Boolean = false
+        override val messageKey: String = "error.policy"
+    }
+
     data object Cancelled : LlmError {
         override val retryable: Boolean = false
         override val messageKey: String = "error.cancelled"
