@@ -7,10 +7,13 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 class OpenAiCompatAdapterTest {
     @Test
@@ -29,5 +32,47 @@ class OpenAiCompatAdapterTest {
         val res = adapter.listModels(acc)
         assertIs<LlmResult.Success<List<RemoteModel>>>(res)
         assertEquals("deepseek/deepseek-r1", res.value.single().id)
+    }
+
+    @Test
+    fun openCodeRequestsAlwaysIncludeDeterministicSessionHeaderAndUserAgent() = runTest {
+        val seenSessions = mutableListOf<String?>()
+        val seenUas = mutableListOf<String?>()
+        val client = HttpClient(
+            MockEngine { req ->
+                seenSessions += req.headers[OpenAiCompatAdapter.OPENCODE_SESSION_HEADER]
+                seenUas += req.headers[HttpHeaders.UserAgent]
+                val sse = """data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}""" + "\n\ndata: [DONE]\n\n"
+                respond(
+                    content = sse,
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+                )
+            },
+        )
+        val adapter = OpenAiCompatAdapter(StaticLlmHttpProvider(client), CredentialResolver { "k".encodeToByteArray() })
+        val acc = ProviderAccount("oc1", "OpenCode Go", Dialect.OPENAI_CHAT_COMPAT, AuthKind.API_KEY, "https://opencode.ai/zen/go/v1", false, "s1", emptyMap(), true, null, 0L, 0L)
+        val route = ModelRoute("r1", "oc1", "deepseek-v4.1-flash", "DeepSeek", CapabilityOverrides(), false, true)
+
+        // 1. Chat-bound request uses deterministic chat session ID.
+        val chatReq = InferenceRequest(
+            account = acc,
+            route = route,
+            systemPrompt = null,
+            messages = listOf(InferenceMessage(LlmMessageRole.USER, listOf(InferencePart.Text("hi")))),
+            promptCacheKey = "chat_99",
+        )
+        val events1 = adapter.stream(chatReq).toList()
+        assertTrue(events1.any { it is InferenceEvent.Completed })
+        assertEquals("kira-chat-chat_99", seenSessions[0])
+        assertEquals(OpenAiCompatAdapter.OPENCODE_USER_AGENT, seenUas[0])
+
+        // 2. Chat-less background call still attaches a stable non-blank fallback session ID.
+        val bgReq = chatReq.copy(promptCacheKey = null)
+        adapter.stream(bgReq).toList()
+        adapter.stream(bgReq).toList()
+        val bgSession1 = assertNotNull(seenSessions[1])
+        assertTrue(bgSession1.startsWith("kira-bg-oc1-"))
+        assertEquals(bgSession1, seenSessions[2], "fallback session must remain stable across background calls")
     }
 }

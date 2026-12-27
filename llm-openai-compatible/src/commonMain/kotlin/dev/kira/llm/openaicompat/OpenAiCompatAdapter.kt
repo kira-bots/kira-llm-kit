@@ -52,6 +52,11 @@ class OpenAiCompatAdapter(
     override val decisionProfile: DecisionProfile = DecisionProfiles.OPENAI_CHAT_COMPAT
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val fallbackSessionToken: String =
+        kotlin.random.Random.nextBytes(8).joinToString("") { byte ->
+            val v = byte.toInt() and 0xFF
+            "${HEX_CHARS[v ushr 4]}${HEX_CHARS[v and 0x0F]}"
+        }
 
     override suspend fun listModels(account: ProviderAccount): LlmResult<List<RemoteModel>> {
         val apiKey = when (val k = credentials.resolveApiKey(account)) {
@@ -64,7 +69,7 @@ class OpenAiCompatAdapter(
         }
         return try {
             val response = client.get(ProviderHttp.endpoint(account.baseUrl, "/models")) {
-                applyHeaders(account, apiKey)
+                applyHeaders(account, apiKey, sessionId = "kira-models-${account.id}")
             }
             val body = response.bodyAsText()
             if (response.status.value !in 200..299) {
@@ -333,7 +338,7 @@ class OpenAiCompatAdapter(
         return try {
             val response = client.post(ProviderHttp.endpoint(request.account.baseUrl, "/embeddings")) {
                 contentType(ContentType.Application.Json)
-                applyHeaders(request.account, apiKey)
+                applyHeaders(request.account, apiKey, sessionId = "kira-embed-${request.account.id}")
                 setBody(body.toString())
             }
             val text = response.bodyAsText()
@@ -378,7 +383,7 @@ class OpenAiCompatAdapter(
         return try {
             val response = client.post(url) {
                 contentType(ContentType.Application.Json)
-                applyHeaders(request.account, apiKey)
+                applyHeaders(request.account, apiKey, sessionId = "kira-decide-${request.account.id}")
                 setBody(body)
             }
             val raw = response.bodyAsText()
@@ -736,6 +741,14 @@ class OpenAiCompatAdapter(
             modelPart.startsWith("deepseek-v4")
     }
 
+    private fun resolveOpenCodeSessionId(accountId: String, sessionId: String?): String {
+        val clean = sessionId?.trim().orEmpty()
+        if (clean.isNotEmpty()) {
+            return if (clean.startsWith("kira-")) clean else "kira-chat-$clean"
+        }
+        return "kira-bg-$accountId-$fallbackSessionToken"
+    }
+
     private fun io.ktor.client.request.HttpRequestBuilder.applyHeaders(
         account: ProviderAccount,
         apiKey: String?,
@@ -743,22 +756,26 @@ class OpenAiCompatAdapter(
     ) {
         if (apiKey != null) header(HttpHeaders.Authorization, "Bearer $apiKey")
         val lowerBase = account.baseUrl.lowercase()
+        val hasHeader: (String) -> Boolean = { name ->
+            account.extraHeaders.keys.any { it.equals(name, ignoreCase = true) }
+        }
         if ("openrouter.ai" in lowerBase) {
             // Only send HTTP-Referer when explicitly configured (avoid unconfirmed hard-coded domain, Issue #20).
-            if (!account.extraHeaders.containsKey("X-Title")) header("X-Title", OPENROUTER_TITLE)
+            if (!hasHeader("X-Title")) header("X-Title", OPENROUTER_TITLE)
         }
         if ("opencode.ai" in lowerBase) {
             // Required by OpenCode Go on every inference request (chat, planner, memory extraction, embeddings):
             // identify client UA and attach a stable session ID for routing and 98%-off prompt caching.
-            if (!account.extraHeaders.containsKey(HttpHeaders.UserAgent)) header(HttpHeaders.UserAgent, OPENCODE_USER_AGENT)
-            if (!account.extraHeaders.containsKey(OPENCODE_SESSION_HEADER)) {
-                header(OPENCODE_SESSION_HEADER, sessionId?.takeIf { it.isNotBlank() } ?: "kira-${account.id}")
+            if (!hasHeader(HttpHeaders.UserAgent)) header(HttpHeaders.UserAgent, OPENCODE_USER_AGENT)
+            if (!hasHeader(OPENCODE_SESSION_HEADER)) {
+                header(OPENCODE_SESSION_HEADER, resolveOpenCodeSessionId(account.id, sessionId))
             }
         }
         account.extraHeaders.forEach { (k, v) -> header(k, v) }
     }
 
     companion object {
+        private const val HEX_CHARS: String = "0123456789abcdef"
         const val OPENROUTER_TITLE: String = "Kira Assistant"
         const val OPENCODE_USER_AGENT: String = "Kira/1.0"
         const val OPENCODE_SESSION_HEADER: String = "x-opencode-session"

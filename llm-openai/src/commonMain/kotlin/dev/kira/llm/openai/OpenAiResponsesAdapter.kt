@@ -49,6 +49,36 @@ class OpenAiResponsesAdapter(
     override val decisionProfile: DecisionProfile = DecisionProfiles.OPENAI_RESPONSES
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val fallbackSessionToken: String =
+        kotlin.random.Random.nextBytes(8).joinToString("") { byte ->
+            val v = byte.toInt() and 0xFF
+            "${HEX_CHARS[v ushr 4]}${HEX_CHARS[v and 0x0F]}"
+        }
+
+    private fun io.ktor.client.request.HttpRequestBuilder.applyHeaders(
+        account: ProviderAccount,
+        apiKey: String?,
+        sessionId: String? = null,
+    ) {
+        if (apiKey != null) header(HttpHeaders.Authorization, "Bearer $apiKey")
+        val lowerBase = account.baseUrl.lowercase()
+        val hasHeader: (String) -> Boolean = { name ->
+            account.extraHeaders.keys.any { it.equals(name, ignoreCase = true) }
+        }
+        if ("opencode.ai" in lowerBase) {
+            if (!hasHeader(HttpHeaders.UserAgent)) header(HttpHeaders.UserAgent, "Kira/1.0")
+            if (!hasHeader("x-opencode-session")) {
+                val clean = sessionId?.trim().orEmpty()
+                val resolved = when {
+                    clean.isEmpty() -> "kira-bg-${account.id}-$fallbackSessionToken"
+                    clean.startsWith("kira-") -> clean
+                    else -> "kira-chat-$clean"
+                }
+                header("x-opencode-session", resolved)
+            }
+        }
+        account.extraHeaders.forEach { (k, v) -> header(k, v) }
+    }
 
     override suspend fun listModels(account: ProviderAccount): LlmResult<List<RemoteModel>> {
         val apiKey = when (val k = credentials.resolveApiKey(account)) {
@@ -61,8 +91,7 @@ class OpenAiResponsesAdapter(
         }
         return try {
             val response = client.get(ProviderHttp.endpoint(account.baseUrl, "/models")) {
-                if (apiKey != null) header(HttpHeaders.Authorization, "Bearer $apiKey")
-                account.extraHeaders.forEach { (k, v) -> header(k, v) }
+                applyHeaders(account, apiKey, sessionId = "kira-models-${account.id}")
             }
             val body = response.bodyAsText()
             if (response.status.value !in 200..299) {
@@ -112,8 +141,7 @@ class OpenAiResponsesAdapter(
             client.preparePost(ProviderHttp.endpoint(request.account.baseUrl, "/responses")) {
                 contentType(ContentType.Application.Json)
                 header(HttpHeaders.Accept, "text/event-stream")
-                if (apiKey != null) header(HttpHeaders.Authorization, "Bearer $apiKey")
-                request.account.extraHeaders.forEach { (k, v) -> header(k, v) }
+                applyHeaders(request.account, apiKey, sessionId = request.promptCacheKey)
                 setBody(payload)
             }.execute { response ->
                 if (response.status.value !in 200..299) {
@@ -260,8 +288,7 @@ class OpenAiResponsesAdapter(
         return try {
             val response = client.post(ProviderHttp.endpoint(request.account.baseUrl, "/embeddings")) {
                 contentType(ContentType.Application.Json)
-                if (apiKey != null) header(HttpHeaders.Authorization, "Bearer $apiKey")
-                request.account.extraHeaders.forEach { (k, v) -> header(k, v) }
+                applyHeaders(request.account, apiKey, sessionId = "kira-embed-${request.account.id}")
                 setBody(bodyObj.toString())
             }
             val text = response.bodyAsText()
@@ -465,6 +492,8 @@ class OpenAiResponsesAdapter(
     }
 
     companion object {
+        private const val HEX_CHARS: String = "0123456789abcdef"
+
         /** [InferenceRequest.options] key for the Responses API `service_tier` ("auto", "default", "flex", "priority"). */
         const val SERVICE_TIER: String = "service_tier"
     }
