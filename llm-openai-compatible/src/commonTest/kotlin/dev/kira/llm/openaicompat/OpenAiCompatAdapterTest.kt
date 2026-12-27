@@ -52,7 +52,17 @@ class OpenAiCompatAdapterTest {
         )
         val adapter = OpenAiCompatAdapter(StaticLlmHttpProvider(client), CredentialResolver { "k".encodeToByteArray() })
         val acc = ProviderAccount("oc1", "OpenCode Go", Dialect.OPENAI_CHAT_COMPAT, AuthKind.API_KEY, "https://opencode.ai/zen/go/v1", false, "s1", emptyMap(), true, null, 0L, 0L)
-        val route = ModelRoute("r1", "oc1", "deepseek-v4.1-flash", "DeepSeek", CapabilityOverrides(), false, true)
+        val route = ProviderRoute(
+            id = "r1",
+            accountId = "oc1",
+            modelId = "deepseek-v4.1-flash",
+            displayName = "DeepSeek",
+            role = ModelRole.MAIN,
+            priority = 0,
+            enabled = true,
+            createdAt = 0L,
+            updatedAt = 0L,
+        )
 
         // 1. Chat-bound request uses deterministic chat session ID.
         val chatReq = InferenceRequest(
