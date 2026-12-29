@@ -262,6 +262,7 @@ class GeminiAdapter(
                         val blockReason = (chunk["promptFeedback"] as? JsonObject)
                             ?.get("blockReason")?.jsonPrimitive?.contentOrNull
                         if (!blockReason.isNullOrBlank()) {
+                            logger.warn("GeminiAdapter", "prompt blocked blockReason=$blockReason model=${request.modelId}")
                             stopReason = StopReason.CONTENT_FILTER
                             sawTerminalEvent = true
                         }
@@ -325,10 +326,17 @@ class GeminiAdapter(
 
                         candidate?.get("finishReason")?.jsonPrimitive?.contentOrNull?.let { reason ->
                             sawTerminalEvent = true
+                            val finishMsg = candidate["finishMessage"]?.jsonPrimitive?.contentOrNull?.take(300)
+                            if (reason != "STOP") {
+                                logger.warn(
+                                    "GeminiAdapter",
+                                    "non-STOP finishReason=$reason model=${request.modelId} textChars=$textChars calls=$toolCallCount msg=${finishMsg.orEmpty()}",
+                                )
+                            }
                             stopReason = when (reason) {
                                 "STOP" -> if (sawToolCall) StopReason.TOOL_USE else StopReason.END_TURN
                                 "MAX_TOKENS" -> StopReason.MAX_TOKENS
-                                "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII" -> StopReason.CONTENT_FILTER
+                                "SAFETY", "IMAGE_SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII" -> StopReason.CONTENT_FILTER
                                 else -> if (sawToolCall) StopReason.TOOL_USE else StopReason.OTHER
                             }
                         }
