@@ -262,7 +262,7 @@ class GeminiAdapter(
                         val blockReason = (chunk["promptFeedback"] as? JsonObject)
                             ?.get("blockReason")?.jsonPrimitive?.contentOrNull
                         if (!blockReason.isNullOrBlank()) {
-                            logger.warn("GeminiAdapter", "prompt blocked blockReason=$blockReason model=${request.modelId}")
+                            logger.warn("GeminiAdapter", "prompt blocked blockReason=$blockReason model=${request.route.modelId}")
                             stopReason = StopReason.CONTENT_FILTER
                             sawTerminalEvent = true
                         }
@@ -330,7 +330,7 @@ class GeminiAdapter(
                             if (reason != "STOP") {
                                 logger.warn(
                                     "GeminiAdapter",
-                                    "non-STOP finishReason=$reason model=${request.modelId} textChars=$textChars calls=$toolCallCount msg=${finishMsg.orEmpty()}",
+                                    "non-STOP finishReason=$reason model=${request.route.modelId} textChars=$textChars calls=$toolCallCount msg=${finishMsg.orEmpty()}",
                                 )
                             }
                             stopReason = when (reason) {
