@@ -1,6 +1,8 @@
 package dev.kira.llm.core
 
 import io.ktor.client.HttpClient
+import io.ktor.client.request.HttpRequestBuilder
+import io.ktor.client.request.header
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import kotlinx.serialization.json.Json
@@ -31,6 +33,34 @@ object ProviderHttp {
         val cleanBase = baseUrl.trimEnd('/')
         val cleanPath = if (path.startsWith("/")) path else "/$path"
         return cleanBase + cleanPath
+    }
+
+    /**
+     * Attaches required OpenCode Go headers (`User-Agent: Kira/1.0` and deterministic `x-opencode-session`)
+     * whenever [account] targets `opencode.ai`, across every dialect (OpenAI, Anthropic, Gemini) and every
+     * call path (stream, listModels, embed, decide, predict) so chat-less background calls never fail HTTP 400.
+     */
+    fun applyOpenCodeHeaders(
+        builder: HttpRequestBuilder,
+        account: ProviderAccount,
+        sessionId: String? = null,
+    ) {
+        if ("opencode.ai" !in account.baseUrl.lowercase()) return
+        val hasHeader: (String) -> Boolean = { name ->
+            account.extraHeaders.keys.any { it.equals(name, ignoreCase = true) }
+        }
+        if (!hasHeader(HttpHeaders.UserAgent)) {
+            builder.header(HttpHeaders.UserAgent, "Kira/1.0")
+        }
+        if (!hasHeader("x-opencode-session")) {
+            val clean = sessionId?.trim().orEmpty()
+            val resolved = when {
+                clean.isEmpty() -> "kira-bg-${account.id}"
+                clean.startsWith("kira-") -> clean
+                else -> "kira-chat-$clean"
+            }
+            builder.header("x-opencode-session", resolved)
+        }
     }
 
     fun parseErrorEnvelope(bodySnippet: String): ParsedProviderError? {

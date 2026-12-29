@@ -58,6 +58,7 @@ class AnthropicMessagesAdapter(
             val response = client.get(ProviderHttp.endpoint(account.baseUrl, "/models")) {
                 header("x-api-key", apiKey)
                 header("anthropic-version", ANTHROPIC_VERSION)
+                ProviderHttp.applyOpenCodeHeaders(this, account, sessionId = null)
                 account.extraHeaders.forEach { (k, v) -> header(k, v) }
             }
             val body = response.bodyAsText()
@@ -119,6 +120,7 @@ class AnthropicMessagesAdapter(
                 header(HttpHeaders.Accept, "text/event-stream")
                 header("x-api-key", apiKey)
                 header("anthropic-version", ANTHROPIC_VERSION)
+                ProviderHttp.applyOpenCodeHeaders(this, request.account, sessionId = request.promptCacheKey)
                 request.account.extraHeaders.forEach { (k, v) -> header(k, v) }
                 setBody(payload)
             }.execute { response ->

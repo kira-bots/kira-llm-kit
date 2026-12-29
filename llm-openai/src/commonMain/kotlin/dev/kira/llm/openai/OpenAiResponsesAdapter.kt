@@ -533,6 +533,8 @@ class OpenAiTranscription(
         return try {
             val response = client.post(ProviderHttp.endpoint(account.baseUrl, "/audio/transcriptions")) {
                 if (apiKey != null) header(HttpHeaders.Authorization, "Bearer $apiKey")
+                ProviderHttp.applyOpenCodeHeaders(this, account, sessionId = "kira-transcribe-${account.id}")
+                account.extraHeaders.forEach { (k, v) -> header(k, v) }
                 setBody(
                     MultiPartFormDataContent(
                         formData {
@@ -610,6 +612,8 @@ class OpenAiRealtimeSecrets(
             val response = client.post(ProviderHttp.endpoint(account.baseUrl, "/realtime/client_secrets")) {
                 contentType(ContentType.Application.Json)
                 if (apiKey != null) header(HttpHeaders.Authorization, "Bearer $apiKey")
+                ProviderHttp.applyOpenCodeHeaders(this, account, sessionId = "kira-realtime-${account.id}")
+                account.extraHeaders.forEach { (k, v) -> header(k, v) }
                 setBody(body.toString())
             }
             val text = response.bodyAsText()

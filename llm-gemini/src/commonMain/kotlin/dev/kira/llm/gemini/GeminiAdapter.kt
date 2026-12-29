@@ -72,6 +72,7 @@ class GeminiAdapter(
                 }
                 val response = client.get(ProviderHttp.endpoint(account.baseUrl, query)) {
                     header("x-goog-api-key", apiKey)
+                    ProviderHttp.applyOpenCodeHeaders(this, account, sessionId = null)
                     account.extraHeaders.forEach { (k, v) -> header(k, v) }
                 }
                 val body = response.bodyAsText()
@@ -171,6 +172,7 @@ class GeminiAdapter(
                 val response = client.post(predictUrl) {
                     contentType(ContentType.Application.Json)
                     header("x-goog-api-key", apiKey)
+                    ProviderHttp.applyOpenCodeHeaders(this, request.account, sessionId = request.promptCacheKey)
                     request.account.extraHeaders.forEach { (k, v) -> header(k, v) }
                     setBody(predictBody)
                 }
@@ -226,6 +228,7 @@ class GeminiAdapter(
                     contentType(ContentType.Application.Json)
                     header(HttpHeaders.Accept, "text/event-stream")
                     header("x-goog-api-key", apiKey)
+                    ProviderHttp.applyOpenCodeHeaders(this, request.account, sessionId = request.promptCacheKey)
                     request.account.extraHeaders.forEach { (k, v) -> header(k, v) }
                     setBody(activePayload)
                 }.execute { response ->
@@ -406,6 +409,7 @@ class GeminiAdapter(
             val response = client.post(url) {
                 contentType(ContentType.Application.Json)
                 header("x-goog-api-key", apiKey)
+                ProviderHttp.applyOpenCodeHeaders(this, request.account, sessionId = null)
                 request.account.extraHeaders.forEach { (k, v) -> header(k, v) }
                 setBody(body.toString())
             }
@@ -446,6 +450,7 @@ class GeminiAdapter(
             val response = client.post(url) {
                 contentType(ContentType.Application.Json)
                 header("x-goog-api-key", apiKey)
+                ProviderHttp.applyOpenCodeHeaders(this, request.account, sessionId = null)
                 request.account.extraHeaders.forEach { (k, v) -> header(k, v) }
                 setBody(payload)
             }
@@ -940,6 +945,8 @@ class GeminiAudioTranscription(
             val response = client.post(url) {
                 contentType(ContentType.Application.Json)
                 header("x-goog-api-key", apiKey)
+                ProviderHttp.applyOpenCodeHeaders(this, account, sessionId = null)
+                account.extraHeaders.forEach { (k, v) -> header(k, v) }
                 setBody(body.toString())
             }
             val text = response.bodyAsText()

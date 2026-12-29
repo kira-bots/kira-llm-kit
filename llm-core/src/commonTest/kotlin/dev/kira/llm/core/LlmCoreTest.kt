@@ -69,4 +69,30 @@ class LlmCoreTest {
         assertIs<LlmResult.Success<String?>>(res)
         assertEquals("test-key", res.value)
     }
+
+    @Test
+    fun applyOpenCodeHeadersAttachesSessionAndUserAgent() {
+        val account = ProviderAccount(
+            id = "opencode-go",
+            label = "OpenCode Go",
+            dialect = Dialect.ANTHROPIC_MESSAGES,
+            authKind = AuthKind.API_KEY,
+            baseUrl = "https://opencode.ai/inference/go/v1",
+            allowCleartext = false,
+            secretRef = "acct/oc",
+            extraHeaders = emptyMap(),
+            enabled = true,
+            validatedAt = null,
+            createdAt = 0L,
+            updatedAt = 0L,
+        )
+        val req = io.ktor.client.request.HttpRequestBuilder()
+        ProviderHttp.applyOpenCodeHeaders(req, account, sessionId = "chat-42")
+        assertEquals("Kira/1.0", req.headers[io.ktor.http.HttpHeaders.UserAgent])
+        assertEquals("kira-chat-chat-42", req.headers["x-opencode-session"])
+
+        val bgReq = io.ktor.client.request.HttpRequestBuilder()
+        ProviderHttp.applyOpenCodeHeaders(bgReq, account, sessionId = null)
+        assertEquals("kira-bg-opencode-go", bgReq.headers["x-opencode-session"])
+    }
 }
