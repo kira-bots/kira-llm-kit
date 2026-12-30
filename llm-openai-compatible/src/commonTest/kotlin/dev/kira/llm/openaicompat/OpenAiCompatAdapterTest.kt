@@ -93,7 +93,7 @@ class OpenAiCompatAdapterTest {
             override fun debug(tag: String, message: String) { logged += "D:$tag:$message" }
             override fun info(tag: String, message: String) { logged += "I:$tag:$message" }
             override fun warn(tag: String, message: String) { logged += "W:$tag:$message" }
-            override fun error(tag: String, message: String) { logged += "E:$tag:$message" }
+            override fun error(tag: String, message: String, throwable: Throwable?) { logged += "E:$tag:$message" }
         }
         val client = HttpClient(
             MockEngine {
@@ -107,7 +107,17 @@ class OpenAiCompatAdapterTest {
         )
         val adapter = OpenAiCompatAdapter(StaticLlmHttpProvider(client), CredentialResolver { "k".encodeToByteArray() }, logger = logger)
         val acc = ProviderAccount("oc1", "OpenCode Go", Dialect.OPENAI_CHAT_COMPAT, AuthKind.API_KEY, "https://opencode.ai/zen/go/v1", false, "s1", emptyMap(), true, null, 0L, 0L)
-        val route = ProviderRoute("r1", "oc1", "deepseek-v4.1-flash", "DeepSeek", ModelRole.MAIN, 0, true, 0L, 0L)
+        val route = ProviderRoute(
+            id = "r1",
+            accountId = "oc1",
+            modelId = "deepseek-v4.1-flash",
+            displayName = "DeepSeek",
+            role = ModelRole.MAIN,
+            priority = 0,
+            enabled = true,
+            createdAt = 0L,
+            updatedAt = 0L,
+        )
         val req = InferenceRequest(
             account = acc,
             route = route,
