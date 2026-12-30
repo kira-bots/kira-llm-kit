@@ -186,6 +186,7 @@ class OpenAiCompatAdapter(
         val startedCalls = linkedSetOf<String>()
         val signatures = mutableMapOf<String, String>()
         var lastUsage: TokenUsage? = null
+        var streamedOutputChars = 0L
         var stopReason = StopReason.END_TURN
         var sawToolCall = false
         var sawTerminalEvent = false
@@ -245,10 +246,16 @@ class OpenAiCompatAdapter(
                     if (delta != null) {
                         val reasoning = delta["reasoning_content"]?.jsonPrimitive?.contentOrNull
                             ?: delta["reasoning"]?.jsonPrimitive?.contentOrNull
-                        if (!reasoning.isNullOrEmpty()) send(InferenceEvent.ReasoningSummaryDelta(reasoning))
+                        if (!reasoning.isNullOrEmpty()) {
+                            streamedOutputChars += reasoning.length
+                            send(InferenceEvent.ReasoningSummaryDelta(reasoning))
+                        }
 
                         val content = delta["content"]?.jsonPrimitive?.contentOrNull
-                        if (!content.isNullOrEmpty()) send(InferenceEvent.TextDelta(content))
+                        if (!content.isNullOrEmpty()) {
+                            streamedOutputChars += content.length
+                            send(InferenceEvent.TextDelta(content))
+                        }
 
                         delta["tool_calls"]?.jsonArray.orEmpty().forEach { tcEl ->
                             val tc = tcEl as? JsonObject ?: return@forEach
@@ -301,11 +308,26 @@ class OpenAiCompatAdapter(
                     send(InferenceEvent.Failed(LlmError.Network("stream ended before completion")))
                 } else {
                     startedCalls.forEach { send(InferenceEvent.ToolCallEnd(it, thoughtSignature = signatures[it])) }
-                    lastUsage?.let { u ->
+                    val elapsedMs = startMark.elapsedNow().inWholeMilliseconds
+                    val u = lastUsage
+                    if (u != null) {
                         logger.info(
-                            "OpenAiCompat", "stream done model=${request.route.modelId} ms=${startMark.elapsedNow().inWholeMilliseconds} stop=$stopReason in=${u.inputTokens} cached=${u.cachedInputTokens} out=${u.outputTokens} toolCalls=${startedCalls.size}",
+                            "OpenAiCompat",
+                            "stream done model=${request.route.modelId} ms=$elapsedMs stop=$stopReason in=${u.inputTokens} cached=${u.cachedInputTokens} out=${u.outputTokens} toolCalls=${startedCalls.size}",
                         )
                         send(InferenceEvent.Usage(u))
+                    } else {
+                        // P1-3: Always emit stream-done telemetry and a char-estimated fallback Usage when
+                        // OpenAI-compatible streams omit the final `usage` SSE chunk.
+                        val estIn = (payloadBytes / 4L).coerceAtLeast(1L)
+                        val estOut = if (streamedOutputChars > 0L) (streamedOutputChars / 4L).coerceAtLeast(1L) else 0L
+                        logger.info(
+                            "OpenAiCompat",
+                            "stream done model=${request.route.modelId} ms=$elapsedMs stop=$stopReason in=$estIn cached=0 out=$estOut toolCalls=${startedCalls.size} usageMissing=true",
+                        )
+                        if (estOut > 0L || startedCalls.isNotEmpty()) {
+                            send(InferenceEvent.Usage(TokenUsage(inputTokens = estIn, outputTokens = estOut)))
+                        }
                     }
                     send(InferenceEvent.Completed(stopReason))
                 }

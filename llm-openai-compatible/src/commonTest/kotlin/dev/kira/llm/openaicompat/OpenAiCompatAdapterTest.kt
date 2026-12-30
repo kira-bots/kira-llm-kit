@@ -85,4 +85,39 @@ class OpenAiCompatAdapterTest {
         assertTrue(bgSession1.startsWith("kira-bg-oc1-"))
         assertEquals(bgSession1, seenSessions[2], "fallback session must remain stable across background calls")
     }
+
+    @Test
+    fun streamMissingUsageStillLogsDoneAndEmitsFallbackUsage() = runTest {
+        val logged = mutableListOf<String>()
+        val logger = object : LlmLogger {
+            override fun debug(tag: String, message: String) { logged += "D:$tag:$message" }
+            override fun info(tag: String, message: String) { logged += "I:$tag:$message" }
+            override fun warn(tag: String, message: String) { logged += "W:$tag:$message" }
+            override fun error(tag: String, message: String) { logged += "E:$tag:$message" }
+        }
+        val client = HttpClient(
+            MockEngine {
+                val sse = """data: {"choices":[{"delta":{"content":"hello world"},"finish_reason":"stop"}]}""" + "\n\ndata: [DONE]\n\n"
+                respond(
+                    content = sse,
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "text/event-stream"),
+                )
+            },
+        )
+        val adapter = OpenAiCompatAdapter(StaticLlmHttpProvider(client), CredentialResolver { "k".encodeToByteArray() }, logger = logger)
+        val acc = ProviderAccount("oc1", "OpenCode Go", Dialect.OPENAI_CHAT_COMPAT, AuthKind.API_KEY, "https://opencode.ai/zen/go/v1", false, "s1", emptyMap(), true, null, 0L, 0L)
+        val route = ProviderRoute("r1", "oc1", "deepseek-v4.1-flash", "DeepSeek", ModelRole.MAIN, 0, true, 0L, 0L)
+        val req = InferenceRequest(
+            account = acc,
+            route = route,
+            systemPrompt = null,
+            messages = listOf(InferenceMessage(LlmMessageRole.USER, listOf(InferencePart.Text("ping")))),
+        )
+        val events = adapter.stream(req).toList()
+        val usageEv = events.filterIsInstance<InferenceEvent.Usage>().firstOrNull()
+        assertNotNull(usageEv, "fallback Usage must be emitted when SSE omits usage chunk")
+        assertTrue(usageEv.usage.outputTokens > 0L)
+        assertTrue(logged.any { "stream done" in it && "usageMissing=true" in it }, "logged=$logged")
+    }
 }
