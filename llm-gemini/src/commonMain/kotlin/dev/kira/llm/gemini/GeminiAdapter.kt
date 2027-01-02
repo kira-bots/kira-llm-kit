@@ -12,6 +12,7 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
+import io.ktor.http.encodeURLQueryComponent
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.serialization.json.Json
@@ -67,10 +68,10 @@ class GeminiAdapter(
             var pages = 0
             do {
                 val query = buildString {
-                    append("/v1beta/models?pageSize=1000")
-                    if (!pageToken.isNullOrBlank()) append("&pageToken=$pageToken")
+                    append("/models?pageSize=1000")
+                    if (!pageToken.isNullOrBlank()) append("&pageToken=${pageToken.encodeURLQueryComponent()}")
                 }
-                val response = client.get(ProviderHttp.endpoint(account.baseUrl, query)) {
+                val response = client.get(geminiEndpoint(account.baseUrl, query)) {
                     header("x-goog-api-key", apiKey)
                     ProviderHttp.applyOpenCodeHeaders(this, account, sessionId = null)
                     account.extraHeaders.forEach { (k, v) -> header(k, v) }
@@ -163,7 +164,7 @@ class GeminiAdapter(
                 ?.joinToString("\n") { it.text }
                 ?.trim()
                 .orEmpty()
-            val predictUrl = ProviderHttp.endpoint(request.account.baseUrl, "/v1beta/$modelPath:predict")
+            val predictUrl = geminiEndpoint(request.account.baseUrl, "/$modelPath:predict")
             val predictBody = buildJsonObject {
                 put("instances", buildJsonArray { add(buildJsonObject { put("prompt", promptText) }) })
                 put("parameters", buildJsonObject { put("sampleCount", 1) })
@@ -200,7 +201,7 @@ class GeminiAdapter(
             return@channelFlow
         }
 
-        val url = ProviderHttp.endpoint(request.account.baseUrl, "/v1beta/$modelPath:streamGenerateContent?alt=sse")
+        val url = geminiEndpoint(request.account.baseUrl, "/$modelPath:streamGenerateContent?alt=sse")
         val initialBodyObj = buildGenerateRequestBody(request)
         val hasCachedContent = "cachedContent" in initialBodyObj
         val initialPayload = initialBodyObj.toString()
@@ -391,7 +392,7 @@ class GeminiAdapter(
             is LlmResult.Success -> c.value
         }
         val modelPath = normalizeModelPath(request.route.modelId)
-        val url = ProviderHttp.endpoint(request.account.baseUrl, "/v1beta/$modelPath:batchEmbedContents")
+        val url = geminiEndpoint(request.account.baseUrl, "/$modelPath:batchEmbedContents")
         val body = buildJsonObject {
             put(
                 "requests",
@@ -451,7 +452,7 @@ class GeminiAdapter(
             is LlmResult.Failure -> return c
             is LlmResult.Success -> c.value
         }
-        val url = ProviderHttp.endpoint(request.account.baseUrl, "/v1beta/decisions")
+        val url = geminiEndpoint(request.account.baseUrl, "/decisions")
         val payload = buildGoogleDecisionsBody(request).toString()
         val started = TimeSource.Monotonic.markNow()
         return try {
@@ -592,11 +593,12 @@ class GeminiAdapter(
 
     internal fun buildGenerateRequestBody(request: InferenceRequest): JsonObject = buildJsonObject {
         val isImageModel = isGeminiImageModel(request.route.modelId)
-        // Keep systemInstruction byte-stable across turns so Gemini's implicit prefix cache (up to 95% input discount)
-        // hits on system + tools + earlier conversation turns. Any per-turn volatile suffix (Retrieved Memories,
-        // Memory Note, Current Time with HH:mm) is moved onto the latest user message instead.
-        val lastUserIdx = request.messages.indexOfLast { it.role == LlmMessageRole.USER }
-        val (stableSystem, volatileTurnContext) = if (lastUserIdx >= 0) {
+        // Keep systemInstruction and historical turns byte-stable across multi-step tool loops so Gemini's
+        // implicit prefix cache (up to 95% input discount) hits on system + tools + earlier conversation turns.
+        // Any per-turn volatile suffix (Retrieved Memories, Memory Note, Current Time) is appended strictly at
+        // the tail of `contents` (never mutating an earlier USER turn mid-tool-loop).
+        val hasMessages = request.messages.isNotEmpty()
+        val (stableSystem, volatileTurnContext) = if (!isImageModel && hasMessages) {
             PromptPrefixSplitter.splitVolatileSystemSuffix(request.systemPrompt)
         } else {
             request.systemPrompt to null
@@ -625,15 +627,12 @@ class GeminiAdapter(
         // Merge consecutive turns sharing the same Gemini role (e.g. parallel LlmMessageRole.TOOL responses
         // both map to "user") so Gemini receives all functionResponse parts in one user turn.
         val mergedContents = mutableListOf<Pair<String, MutableList<JsonObject>>>()
-        request.messages.forEachIndexed { msgIdx, msg ->
+        request.messages.forEach { msg ->
             val role = when (msg.role) {
                 LlmMessageRole.ASSISTANT -> "model"
                 LlmMessageRole.USER, LlmMessageRole.TOOL, LlmMessageRole.SYSTEM -> "user"
             }
             val msgParts = mutableListOf<JsonObject>()
-            if (!isImageModel && msgIdx == lastUserIdx && !volatileTurnContext.isNullOrBlank()) {
-                msgParts += buildJsonObject { put("text", volatileTurnContext) }
-            }
             msg.parts.forEach { part ->
                 when (part) {
                     is InferencePart.Text -> msgParts += buildJsonObject { put("text", part.text) }
@@ -684,6 +683,17 @@ class GeminiAdapter(
                 } else {
                     mergedContents += role to msgParts
                 }
+            }
+        }
+        // Attach volatile context strictly at the tail (after final USER parts or trailing functionResponse parts)
+        // so historical messages in a multi-step tool loop stay byte-immutable for prefix caching.
+        if (!isImageModel && !volatileTurnContext.isNullOrBlank()) {
+            val volatilePart = buildJsonObject { put("text", volatileTurnContext) }
+            val last = mergedContents.lastOrNull()
+            if (last != null && last.first == "user") {
+                last.second += volatilePart
+            } else {
+                mergedContents += "user" to mutableListOf(volatilePart)
             }
         }
         put(
@@ -854,6 +864,21 @@ class GeminiAdapter(
         /** [InferenceRequest.options] key: Gemini 2.5 thinking budget in tokens (0 = off). */
         const val THINKING_BUDGET: String = "thinking_budget"
 
+        /**
+         * Normalizes [baseUrl] and appends `/v1beta` only when [baseUrl] does not already end with `/v1beta` or `/v1`,
+         * preventing `/v1beta/v1beta/...` HTTP 404 errors when accounts store a versioned Gemini base URL.
+         */
+        internal fun geminiEndpoint(baseUrl: String, pathAfterVersion: String): String {
+            val cleanBase = baseUrl.trimEnd('/')
+            val cleanPath = if (pathAfterVersion.startsWith("/")) pathAfterVersion else "/$pathAfterVersion"
+            val lower = cleanBase.lowercase()
+            return if (lower.endsWith("/v1beta") || lower.endsWith("/v1")) {
+                cleanBase + cleanPath
+            } else {
+                "$cleanBase/v1beta$cleanPath"
+            }
+        }
+
         /** Identifies native Gemini/Imagen image-generation models that require `responseModalities = ["TEXT", "IMAGE"]` and no function declarations. */
         fun isGeminiImageModel(modelId: String): Boolean {
             val lower = modelId.removePrefix("models/").lowercase()
@@ -903,7 +928,7 @@ class GeminiAudioTranscription(
             is LlmResult.Success -> c.value
         }
         val modelPath = if (modelId.startsWith("models/")) modelId else "models/$modelId"
-        val url = ProviderHttp.endpoint(account.baseUrl, "/v1beta/$modelPath:generateContent")
+        val url = GeminiAdapter.geminiEndpoint(account.baseUrl, "/$modelPath:generateContent")
         val prompt = buildString {
             append("Transcribe the speech verbatim in its original language. Output only the transcript text.")
             if (!languageHint.isNullOrBlank()) append(" Language hint: $languageHint.")

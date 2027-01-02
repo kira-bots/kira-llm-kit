@@ -9,9 +9,13 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -129,5 +133,87 @@ class OpenAiCompatAdapterTest {
         assertNotNull(usageEv, "fallback Usage must be emitted when SSE omits usage chunk")
         assertTrue(usageEv.usage.outputTokens > 0L)
         assertTrue(logged.any { "stream done" in it && "usageMissing=true" in it }, "logged=$logged")
+    }
+
+    @Test
+    fun multiStepToolLoopPreservesHistoricalUserPrefixAndPlacesVolatileAtTail() {
+        val adapter = OpenAiCompatAdapter(
+            StaticLlmHttpProvider(HttpClient(MockEngine { error("unused") })),
+            CredentialResolver { "k".encodeToByteArray() },
+        )
+        val acc = ProviderAccount("oc1", "OpenCode Go", Dialect.OPENAI_CHAT_COMPAT, AuthKind.API_KEY, "https://opencode.ai/zen/go/v1", false, "s1", emptyMap(), true, null, 0L, 0L)
+        val route = ProviderRoute("r1", "oc1", "deepseek-v4.1-flash", "DeepSeek", ModelRole.MAIN, 0, true, createdAt = 0L, updatedAt = 0L)
+        val req = InferenceRequest(
+            account = acc,
+            route = route,
+            systemPrompt = "Static system\n\n## Current Time\n2027-01-02 10:05",
+            messages = listOf(
+                InferenceMessage(LlmMessageRole.USER, listOf(InferencePart.Text("Check weather"))),
+                InferenceMessage(LlmMessageRole.ASSISTANT, listOf(InferencePart.ToolCall("tc_1", "weather", """{"city":"NYC"}"""))),
+                InferenceMessage(LlmMessageRole.TOOL, listOf(InferencePart.ToolResult("tc_1", "weather", "72F sunny"))),
+            ),
+        )
+        val body = adapter.buildChatCompletionsRequestBody(req)
+        val msgs = body["messages"]!!.jsonArray
+        assertEquals(4, msgs.size)
+        assertEquals("Static system", msgs[0].jsonObject["content"]!!.jsonPrimitive.content)
+        // Historical user message MUST stay byte-immutable without volatile text.
+        assertEquals("Check weather", msgs[1].jsonObject["content"]!!.jsonPrimitive.content)
+        assertEquals("assistant", msgs[2].jsonObject["role"]!!.jsonPrimitive.content)
+        // Volatile text is attached strictly to the final tool message tail.
+        val tailTool = msgs[3].jsonObject
+        assertEquals("tool", tailTool["role"]!!.jsonPrimitive.content)
+        val tailContent = tailTool["content"]!!.jsonPrimitive.content
+        assertTrue(tailContent.startsWith("72F sunny"))
+        assertTrue(tailContent.contains("## Current Time"))
+    }
+
+    @Test
+    fun streamToolCallsAvoidsDuplicateStartSupportsDelayedNameAndGeneratesUniqueFallbackIds() = runTest {
+        // 1. Omitted `id` (Ollama/llama.cpp style) with name repeated on chunk 2 -> single ToolCallStart, unique IDs per stream.
+        val omittedIdSse = buildString {
+            append("""data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"search","arguments":"{\"q\":"}}]}}]}""" + "\n\n")
+            append("""data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"search","arguments":"\"kira\"}"}}]},"finish_reason":"tool_calls"}]}""" + "\n\n")
+            append("data: [DONE]\n\n")
+        }
+        val client1 = HttpClient(
+            MockEngine {
+                respond(omittedIdSse, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
+            },
+        )
+        val adapter1 = OpenAiCompatAdapter(StaticLlmHttpProvider(client1), CredentialResolver { "k".encodeToByteArray() })
+        val acc = ProviderAccount("local", "Ollama", Dialect.OPENAI_CHAT_COMPAT, AuthKind.LOCAL_NONE, "http://127.0.0.1:11434/v1", true, null, emptyMap(), true, null, 0L, 0L)
+        val route = ProviderRoute("r1", "local", "qwen3", "Qwen", ModelRole.MAIN, 0, true, createdAt = 0L, updatedAt = 0L)
+        val req = InferenceRequest(
+            account = acc,
+            route = route,
+            messages = listOf(InferenceMessage(LlmMessageRole.USER, listOf(InferencePart.Text("find kira")))),
+        )
+        val run1Starts = adapter1.stream(req).toList().filterIsInstance<InferenceEvent.ToolCallStart>()
+        val run2Starts = adapter1.stream(req).toList().filterIsInstance<InferenceEvent.ToolCallStart>()
+        assertEquals(1, run1Starts.size, "must not emit duplicate ToolCallStart when id is omitted")
+        assertEquals("search", run1Starts[0].name)
+        assertEquals(1, run2Starts.size)
+        assertNotEquals(run1Starts[0].callId, run2Starts[0].callId, "fallback call IDs must be unique across steps")
+
+        // 2. Delayed `function.name` arriving on chunk 2 with repeated `id`, followed by chunk 3 repeating name.
+        val delayedNameSse = buildString {
+            append("""data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_42","function":{"name":"","arguments":""}}]}}]}""" + "\n\n")
+            append("""data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_42","function":{"name":"weather","arguments":"{\"city\":"}}]}}]}""" + "\n\n")
+            append("""data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_42","function":{"name":"weather","arguments":"\"NYC\"}"}}]},"finish_reason":"tool_calls"}]}""" + "\n\n")
+            append("data: [DONE]\n\n")
+        }
+        val client2 = HttpClient(
+            MockEngine {
+                respond(delayedNameSse, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
+            },
+        )
+        val adapter2 = OpenAiCompatAdapter(StaticLlmHttpProvider(client2), CredentialResolver { "k".encodeToByteArray() })
+        val delayedStarts = adapter2.stream(req).toList().filterIsInstance<InferenceEvent.ToolCallStart>()
+        assertEquals(2, delayedStarts.size, "initial empty-name start + single follow-up with resolved name")
+        assertEquals("call_42", delayedStarts[0].callId)
+        assertEquals("", delayedStarts[0].name)
+        assertEquals("call_42", delayedStarts[1].callId)
+        assertEquals("weather", delayedStarts[1].name)
     }
 }

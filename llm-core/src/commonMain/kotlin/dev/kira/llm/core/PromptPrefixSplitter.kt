@@ -25,16 +25,24 @@ object PromptPrefixSplitter {
     /** Returns the earliest index of any volatile marker in [systemPrompt], or `null` if none match. */
     fun firstVolatileIndex(systemPrompt: String): Int? =
         VOLATILE_MARKERS.mapNotNull { marker ->
-            systemPrompt.indexOf(marker).takeIf { it >= 0 }
+            val heading = marker.removePrefix("\n\n")
+            listOfNotNull(
+                if (systemPrompt.startsWith(heading)) 0 else null,
+                systemPrompt.indexOf(marker).takeIf { it >= 0 },
+                systemPrompt.indexOf("\r\n\r\n$heading").takeIf { it >= 0 },
+            ).minOrNull()
         }.minOrNull()
 
     /**
      * Splits [systemPrompt] into `(stablePrefix, volatileSuffix)` at the earliest volatile marker.
-     * Returns `(systemPrompt, null)` if no volatile marker is present, or `(null, null)` when blank.
+     * Both branches trim trailing whitespace on `stablePrefix` so Turn 1 (without volatile sections)
+     * and Turn 2 (with volatile sections) match byte-for-byte for prompt caching.
+     * Returns `(null, null)` when blank.
      */
     fun splitVolatileSystemSuffix(systemPrompt: String?): Pair<String?, String?> {
         if (systemPrompt.isNullOrBlank()) return null to null
-        val splitAt = firstVolatileIndex(systemPrompt) ?: return systemPrompt to null
+        val splitAt = firstVolatileIndex(systemPrompt)
+            ?: return systemPrompt.trimEnd().takeIf { it.isNotBlank() } to null
         val stable = systemPrompt.substring(0, splitAt).trimEnd()
         val volatile = systemPrompt.substring(splitAt).trim()
         return stable.takeIf { it.isNotBlank() } to volatile.takeIf { it.isNotBlank() }
@@ -48,10 +56,10 @@ object PromptPrefixSplitter {
         val base = systemPrompt?.takeIf { it.isNotBlank() } ?: return note
         if (note in base) return base
         val splitAt = firstVolatileIndex(base)
-        return if (splitAt == null) {
-            "$base\n\n$note"
-        } else {
-            base.substring(0, splitAt) + "\n\n" + note + base.substring(splitAt)
+        return when {
+            splitAt == null -> "${base.trimEnd()}\n\n$note"
+            splitAt == 0 -> "$note\n\n$base"
+            else -> base.substring(0, splitAt).trimEnd() + "\n\n" + note + base.substring(splitAt)
         }
     }
 }

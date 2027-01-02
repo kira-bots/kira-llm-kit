@@ -6,9 +6,11 @@ import io.ktor.client.request.header
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.math.roundToLong
 
 data class ParsedProviderError(
     val code: String?,
@@ -65,8 +67,13 @@ object ProviderHttp {
 
     fun parseErrorEnvelope(bodySnippet: String): ParsedProviderError? {
         val trimmed = bodySnippet.trim()
-        if (!trimmed.startsWith("{")) return null
-        val root = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: return null
+        if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null
+        val parsedElement = runCatching { json.parseToJsonElement(trimmed) }.getOrNull() ?: return null
+        val root = when (parsedElement) {
+            is JsonObject -> parsedElement
+            is JsonArray -> parsedElement.firstOrNull() as? JsonObject
+            else -> null
+        } ?: return null
         val errObj = (root["error"] as? JsonObject) ?: root
         val code = errObj["code"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
         val type = (errObj["type"] ?: errObj["status"])?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
@@ -132,12 +139,19 @@ object ProviderHttp {
                 ) {
                     LlmError.Quota(if ("insufficient_quota" in detail.lowercase()) detail else "$detail (insufficient_quota)")
                 } else {
-                    val retryAfterMs = headers["retry-after-ms"]?.trim()?.toLongOrNull()
-                        ?: headers[HttpHeaders.RetryAfter]?.trim()?.toDoubleOrNull()?.let { (it * 1_000.0).toLong() }
-                    LlmError.RateLimit(retryAfterMillis = retryAfterMs?.coerceAtLeast(0L), detail = detail)
+                    val retryAfterMs = headers["retry-after-ms"]?.trim()?.toDoubleOrNull()
+                        ?.takeIf { it.isFinite() }?.roundToLong()?.coerceIn(0L, 300_000L)
+                        ?: headers[HttpHeaders.RetryAfter]?.trim()?.toDoubleOrNull()
+                            ?.takeIf { it.isFinite() }?.let { (it * 1_000.0).roundToLong() }?.coerceIn(0L, 300_000L)
+                    LlmError.RateLimit(retryAfterMillis = retryAfterMs, detail = detail)
                 }
             }
-            400 -> if ("api_key_invalid" in lower || "api key not valid" in lower) LlmError.Auth(detail) else LlmError.InvalidRequest(detail)
+            400 -> when {
+                "api_key_invalid" in lower || "api key not valid" in lower -> LlmError.Auth(detail)
+                "credit balance" in lower -> LlmError.Quota(detail)
+                else -> LlmError.InvalidRequest(detail)
+            }
+            408 -> LlmError.Network(detail)
             404, 422 -> LlmError.InvalidRequest(detail)
             500, 502, 503, 504, 529 -> LlmError.ProviderUnavailable(detail)
             else -> if (status >= 500) LlmError.ProviderUnavailable(detail) else LlmError.Unknown(detail)

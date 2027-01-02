@@ -182,8 +182,13 @@ class OpenAiCompatAdapter(
         )
         // The call each `index` is currently streaming. Gemini's OpenAI-compatible endpoint can stream parallel calls
         // without distinct indexes, so a delta with a new `id` always starts a new call (live Android run 46801334517).
+        val streamNonce = kotlin.random.Random.nextBytes(4).joinToString("") { byte ->
+            val v = byte.toInt() and 0xFF
+            "${HEX_CHARS[v ushr 4]}${HEX_CHARS[v and 0x0F]}"
+        }
         val activeCallsByIndex = mutableMapOf<Int, String>()
         val startedCalls = linkedSetOf<String>()
+        val emittedNames = mutableMapOf<String, String>()
         val signatures = mutableMapOf<String, String>()
         var lastUsage: TokenUsage? = null
         var streamedOutputChars = 0L
@@ -264,25 +269,25 @@ class OpenAiCompatAdapter(
                             val id = tc["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                             val name = fn?.get("name")?.jsonPrimitive?.contentOrNull
                             val signature = thoughtSignatureOf(tc)
-                            if (id != null && id !in startedCalls) {
-                                activeCallsByIndex[index] = id
-                                startedCalls += id
+                            val callId = id ?: activeCallsByIndex[index] ?: "compat_call_${streamNonce}_$index"
+                            if (callId !in startedCalls) {
+                                activeCallsByIndex[index] = callId
+                                startedCalls += callId
+                                emittedNames[callId] = name.orEmpty()
                                 sawToolCall = true
-                                send(InferenceEvent.ToolCallStart(callId = id, name = name.orEmpty(), thoughtSignature = signature))
-                            }
-                            val callId = id ?: activeCallsByIndex[index] ?: "compat_call_$index".also {
-                                activeCallsByIndex[index] = it
-                                startedCalls += it
-                                sawToolCall = true
-                                send(InferenceEvent.ToolCallStart(callId = it, name = name.orEmpty(), thoughtSignature = signature))
-                            }
-                            // Some OpenAI-compatible servers send `id` in chunk 1 with an empty name and `function.name` in chunk 2.
-                            if (!name.isNullOrEmpty() && callId in startedCalls && id == null) {
+                                send(InferenceEvent.ToolCallStart(callId = callId, name = name.orEmpty(), thoughtSignature = signature))
+                            } else if (emittedNames[callId].isNullOrEmpty() && !name.isNullOrEmpty()) {
+                                // Some OpenAI-compatible servers send `id` in chunk 1 with an empty name and `function.name`
+                                // in chunk 2 (with or without repeating `id`). Emit a single follow-up update.
+                                emittedNames[callId] = name
                                 send(InferenceEvent.ToolCallStart(callId = callId, name = name, thoughtSignature = signature))
                             }
                             if (signature != null) signatures[callId] = signature
                             val argDelta = fn?.get("arguments")?.jsonPrimitive?.contentOrNull.orEmpty()
-                            if (argDelta.isNotEmpty()) send(InferenceEvent.ToolCallArgsDelta(callId, argDelta))
+                            if (argDelta.isNotEmpty()) {
+                                streamedOutputChars += argDelta.length
+                                send(InferenceEvent.ToolCallArgsDelta(callId, argDelta))
+                            }
                         }
                     }
 
@@ -565,11 +570,17 @@ class OpenAiCompatAdapter(
         request.options["reasoning_effort"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let {
             put("reasoning_effort", it)
         }
-        // Keep the system prompt byte-identical across turns so prefix prompt caching (e.g. OpenCode Go 98% cache
-        // discount) hits consistently; move volatile time & retrieved-memory suffixes onto the latest user message.
+        // Keep the system prompt and historical turns byte-identical across multi-step tool loops so prefix prompt
+        // caching (e.g. OpenCode Go 98% cache discount) hits consistently. Attach volatile suffixes strictly at the
+        // tail: onto the final USER message when it is the last message, onto the final TOOL result during multi-step
+        // tool loops, or as a trailing user message if the last message is ASSISTANT.
         val (stableSystem, volatileSuffix) = PromptPrefixSplitter.splitVolatileSystemSuffix(request.systemPrompt)
+        val hasMessages = request.messages.isNotEmpty()
         val lastUserIdx = request.messages.indexOfLast { it.role == LlmMessageRole.USER }
-        val effectiveSystem = if (lastUserIdx < 0 && !volatileSuffix.isNullOrBlank()) {
+        val attachVolatileToLastUser = hasMessages &&
+            lastUserIdx == request.messages.lastIndex &&
+            request.messages[lastUserIdx].parts.none { it is InferencePart.ToolResult }
+        val effectiveSystem = if (!hasMessages && !volatileSuffix.isNullOrBlank()) {
             listOfNotNull(stableSystem?.takeIf { it.isNotBlank() }, volatileSuffix).joinToString("\n\n")
         } else {
             stableSystem
@@ -580,20 +591,33 @@ class OpenAiCompatAdapter(
                 effectiveSystem?.takeIf { it.isNotBlank() }?.let { sys ->
                     add(buildJsonObject { put("role", "system"); put("content", sys) })
                 }
+                var volatileAttached = !hasMessages || volatileSuffix.isNullOrBlank()
                 request.messages.forEachIndexed { idx, msg ->
                     val toolCalls = msg.parts.filterIsInstance<InferencePart.ToolCall>()
                     val toolResults = msg.parts.filterIsInstance<InferencePart.ToolResult>()
                     val attachments = msg.parts.filterIsInstance<InferencePart.Attachment>()
                     val textParts = msg.parts.filterIsInstance<InferencePart.Text>()
-                    val suffixNote = if (idx == lastUserIdx && !volatileSuffix.isNullOrBlank()) "\n\n$volatileSuffix" else ""
+                    val isFinalMessage = idx == request.messages.lastIndex
+                    val suffixNote = if (attachVolatileToLastUser && idx == lastUserIdx && !volatileSuffix.isNullOrBlank()) {
+                        volatileAttached = true
+                        "\n\n$volatileSuffix"
+                    } else {
+                        ""
+                    }
 
                     if (toolResults.isNotEmpty()) {
-                        toolResults.forEach { tr ->
+                        toolResults.forEachIndexed { trIdx, tr ->
+                            val content = if (!volatileAttached && isFinalMessage && trIdx == toolResults.lastIndex && !volatileSuffix.isNullOrBlank()) {
+                                volatileAttached = true
+                                if (tr.content.isNotEmpty()) "${tr.content}\n\n$volatileSuffix" else volatileSuffix
+                            } else {
+                                tr.content
+                            }
                             add(
                                 buildJsonObject {
                                     put("role", "tool")
                                     put("tool_call_id", tr.callId)
-                                    put("content", tr.content)
+                                    put("content", content)
                                 },
                             )
                         }
@@ -682,6 +706,9 @@ class OpenAiCompatAdapter(
                             },
                         )
                     }
+                }
+                if (!volatileAttached && !volatileSuffix.isNullOrBlank()) {
+                    add(buildJsonObject { put("role", "user"); put("content", volatileSuffix) })
                 }
             },
         )

@@ -132,6 +132,7 @@ class OpenAiResponsesAdapter(
         }
         val payload = buildResponsesRequestBody(request).toString()
         val callIdByItemId = mutableMapOf<String, String>()
+        val startedCalls = linkedSetOf<String>()
         val argsDeltaSeen = mutableSetOf<String>()
         val endedCalls = mutableSetOf<String>()
         var sawToolCall = false
@@ -151,6 +152,7 @@ class OpenAiResponsesAdapter(
                     return@execute
                 }
                 response.bodyAsChannel().parseSseEvents().collect { sse ->
+                    if (completedEmitted) return@collect
                     val data = sse.data.trim()
                     if (data.isEmpty() || data == "[DONE]") return@collect
                     val obj = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return@collect
@@ -171,6 +173,7 @@ class OpenAiResponsesAdapter(
                                 val callId = item["call_id"]?.jsonPrimitive?.contentOrNull ?: itemId ?: return@collect
                                 val name = item["name"]?.jsonPrimitive?.contentOrNull ?: return@collect
                                 if (itemId != null) callIdByItemId[itemId] = callId
+                                startedCalls += callId
                                 sawToolCall = true
                                 send(InferenceEvent.ToolCallStart(callId = callId, name = name))
                             }
@@ -214,7 +217,7 @@ class OpenAiResponsesAdapter(
                             }
                         }
                         "response.completed", "response.incomplete" -> {
-                            callIdByItemId.values.forEach { cid ->
+                            startedCalls.forEach { cid ->
                                 if (endedCalls.add(cid)) send(InferenceEvent.ToolCallEnd(cid))
                             }
                             val resp = obj["response"] as? JsonObject
@@ -246,10 +249,14 @@ class OpenAiResponsesAdapter(
                                 code.isNotEmpty() -> code
                                 else -> type
                             }
+                            val codeLower = code.lowercase()
                             val mapped = when {
-                                "insufficient_quota" in code -> LlmError.Quota(detail)
-                                "rate_limit" in code -> LlmError.RateLimit(detail = detail)
-                                "invalid" in code -> LlmError.InvalidRequest(detail)
+                                "authentication" in codeLower || "invalid_api_key" in codeLower -> LlmError.Auth(detail)
+                                "insufficient_quota" in codeLower -> LlmError.Quota(detail)
+                                "rate_limit" in codeLower -> LlmError.RateLimit(detail = detail)
+                                "context_length_exceeded" in codeLower ||
+                                    "model_not_found" in codeLower ||
+                                    "invalid" in codeLower -> LlmError.InvalidRequest(detail)
                                 else -> LlmError.ProviderUnavailable(detail)
                             }
                             completedEmitted = true
@@ -316,14 +323,15 @@ class OpenAiResponsesAdapter(
 
     internal fun buildResponsesRequestBody(request: InferenceRequest): JsonObject = buildJsonObject {
         val isReasoningModel = isReasoningModel(request)
-        // Keep `instructions` byte-stable across turns so OpenAI prefix caching (`prompt_cache_key`) hits
-        // consistently; move per-turn volatile suffixes onto the latest user message.
-        val lastUserIdx = request.messages.indexOfLast { it.role == LlmMessageRole.USER }
-        val (stableSystem, volatileTurnContext) = if (lastUserIdx >= 0) {
+        // Keep `instructions` and historical turns byte-stable across multi-step tool loops so OpenAI prefix
+        // caching (`prompt_cache_key`) hits consistently; attach volatile suffixes strictly at the tail.
+        val hasMessages = request.messages.isNotEmpty()
+        val (stableSystem, volatileTurnContext) = if (hasMessages) {
             PromptPrefixSplitter.splitVolatileSystemSuffix(request.systemPrompt)
         } else {
             request.systemPrompt to null
         }
+        val lastUserIdx = request.messages.indexOfLast { it.role == LlmMessageRole.USER }
         put("model", request.route.modelId)
         put("stream", true)
         put("store", false)
@@ -332,18 +340,19 @@ class OpenAiResponsesAdapter(
         request.maxOutputTokens?.let { put("max_output_tokens", it) }
         // A caller may ask for a processing tier ("priority" trades price for latency); none leaves the account default.
         request.options[SERVICE_TIER]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { put("service_tier", it) }
-        if (!isReasoningModel) {
+        val effort = request.options["reasoning_effort"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val skipSummary = request.options["skip_reasoning_summary"]?.jsonPrimitive?.contentOrNull == "true"
+        if (!isReasoningModel || effort.equals("none", ignoreCase = true)) {
             request.temperature?.let { put("temperature", it) }
+            if (isReasoningModel && effort != null) {
+                put("reasoning", buildJsonObject { put("effort", effort) })
+            }
         } else {
-            val effort = request.options["reasoning_effort"]?.jsonPrimitive?.contentOrNull
-            val skipSummary = request.options["skip_reasoning_summary"]?.jsonPrimitive?.contentOrNull == "true"
-            put(
-                "reasoning",
-                buildJsonObject {
-                    if (!skipSummary) put("summary", "auto")
-                    if (!effort.isNullOrBlank()) put("effort", effort)
-                },
-            )
+            val reasoningObj = buildJsonObject {
+                if (!skipSummary) put("summary", "auto")
+                if (effort != null) put("effort", effort)
+            }
+            if (reasoningObj.isNotEmpty()) put("reasoning", reasoningObj)
             if (!skipSummary) {
                 put("include", buildJsonArray { add(JsonPrimitive("reasoning.encrypted_content")) })
             }
@@ -402,18 +411,16 @@ class OpenAiResponsesAdapter(
         volatileTurnContext: String? = null,
         lastUserIdx: Int = -1,
     ): JsonArray = buildJsonArray {
+        val attachVolatileToLastUser = !volatileTurnContext.isNullOrBlank() &&
+            lastUserIdx >= 0 &&
+            lastUserIdx == request.messages.lastIndex &&
+            request.messages[lastUserIdx].parts.none { it is InferencePart.ToolResult }
+
         request.messages.forEachIndexed { idx, msg ->
             val contentParts = mutableListOf<JsonElement>()
             val opaqueReasoning = mutableListOf<JsonObject>()
             val toolCalls = mutableListOf<InferencePart.ToolCall>()
             val toolResults = mutableListOf<InferencePart.ToolResult>()
-
-            if (idx == lastUserIdx && !volatileTurnContext.isNullOrBlank()) {
-                contentParts += buildJsonObject {
-                    put("type", "input_text")
-                    put("text", volatileTurnContext)
-                }
-            }
 
             msg.parts.forEach { part ->
                 when (part) {
@@ -448,6 +455,12 @@ class OpenAiResponsesAdapter(
                     is InferencePart.ReasoningSummary, is InferencePart.ThinkingBlock -> Unit
                 }
             }
+            if (attachVolatileToLastUser && idx == lastUserIdx) {
+                contentParts += buildJsonObject {
+                    put("type", "input_text")
+                    put("text", volatileTurnContext)
+                }
+            }
             opaqueReasoning.forEach { add(it) }
             if (contentParts.isNotEmpty()) {
                 add(
@@ -477,6 +490,26 @@ class OpenAiResponsesAdapter(
                 )
             }
         }
+        // During multi-step tool loops (where tool-call/tool-result items follow the user message), append the
+        // volatile suffix strictly at the tail so historical KV-cache prefixes are never mutated mid-turn.
+        if (!volatileTurnContext.isNullOrBlank() && !attachVolatileToLastUser) {
+            add(
+                buildJsonObject {
+                    put("role", "user")
+                    put(
+                        "content",
+                        buildJsonArray {
+                            add(
+                                buildJsonObject {
+                                    put("type", "input_text")
+                                    put("text", volatileTurnContext)
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
     }
 
     private fun parseUsage(obj: JsonObject?): TokenUsage? {
@@ -501,8 +534,12 @@ class OpenAiResponsesAdapter(
     private fun isReasoningModel(request: InferenceRequest): Boolean {
         if (request.route.capabilityOverrides.reasoning == true) return true
         if (request.options["reasoning_effort"] != null) return true
-        val id = request.route.modelId.lowercase()
-        return id.startsWith("o1") || id.startsWith("o3") || id.startsWith("o4") || id.startsWith("gpt-5")
+        val id = request.route.modelId.substringAfter('/').lowercase()
+        return id.startsWith("o1") ||
+            id.startsWith("o3") ||
+            id.startsWith("o4") ||
+            id.startsWith("gpt-5") ||
+            id.startsWith("gpt-6")
     }
 }
 

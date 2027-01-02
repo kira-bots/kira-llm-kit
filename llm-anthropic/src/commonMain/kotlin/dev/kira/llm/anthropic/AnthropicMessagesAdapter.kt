@@ -131,6 +131,7 @@ class AnthropicMessagesAdapter(
                     return@execute
                 }
                 response.bodyAsChannel().parseSseEvents().collect { sse ->
+                    if (terminated) return@collect
                     val data = sse.data.trim()
                     if (data.isEmpty()) return@collect
                     val obj = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return@collect
@@ -139,9 +140,10 @@ class AnthropicMessagesAdapter(
                         "message_start" -> {
                             val usage = ((obj["message"] as? JsonObject)?.get("usage") as? JsonObject)
                             if (usage != null) {
-                                inputTokens = usage["input_tokens"]?.jsonPrimitive?.longOrNull ?: 0L
-                                cachedInputTokens = usage["cache_read_input_tokens"]?.jsonPrimitive?.longOrNull ?: 0L
-                                cacheWriteTokens = usage["cache_creation_input_tokens"]?.jsonPrimitive?.longOrNull ?: 0L
+                                usage["input_tokens"]?.jsonPrimitive?.longOrNull?.let { inputTokens = it }
+                                usage["cache_read_input_tokens"]?.jsonPrimitive?.longOrNull?.let { cachedInputTokens = it }
+                                usage["cache_creation_input_tokens"]?.jsonPrimitive?.longOrNull?.let { cacheWriteTokens = it }
+                                usage["output_tokens"]?.jsonPrimitive?.longOrNull?.let { outputTokens = it }
                             }
                         }
                         "content_block_start" -> {
@@ -164,6 +166,16 @@ class AnthropicMessagesAdapter(
                                     thinkingTextByIndex[index] = StringBuilder(initial)
                                     thinkingSigByIndex[index] = StringBuilder(initialSig)
                                     if (initial.isNotEmpty()) send(InferenceEvent.ReasoningSummaryDelta(initial))
+                                }
+                                "redacted_thinking" -> {
+                                    val redactedData = block["data"]?.jsonPrimitive?.contentOrNull
+                                    if (!redactedData.isNullOrEmpty()) {
+                                        val canonical = buildJsonObject {
+                                            put("type", "redacted_thinking")
+                                            put("data", redactedData)
+                                        }
+                                        send(InferenceEvent.OpaqueReasoning(canonical.toString()))
+                                    }
                                 }
                                 "text" -> {
                                     val initial = block["text"]?.jsonPrimitive?.contentOrNull
@@ -246,7 +258,12 @@ class AnthropicMessagesAdapter(
                                 }
                             }
                             val usage = obj["usage"] as? JsonObject
-                            usage?.get("output_tokens")?.jsonPrimitive?.longOrNull?.let { outputTokens = it }
+                            if (usage != null) {
+                                usage["input_tokens"]?.jsonPrimitive?.longOrNull?.let { inputTokens = it }
+                                usage["cache_read_input_tokens"]?.jsonPrimitive?.longOrNull?.let { cachedInputTokens = it }
+                                usage["cache_creation_input_tokens"]?.jsonPrimitive?.longOrNull?.let { cacheWriteTokens = it }
+                                usage["output_tokens"]?.jsonPrimitive?.longOrNull?.let { outputTokens = it }
+                            }
                         }
                         "message_stop" -> {
                             // Normalized TokenUsage contract (Issue #21):
@@ -267,12 +284,18 @@ class AnthropicMessagesAdapter(
                         "error" -> {
                             val err = obj["error"] as? JsonObject
                             val errType = err?.get("type")?.jsonPrimitive?.contentOrNull.orEmpty()
+                            val parsedErr = ProviderHttp.parseErrorEnvelope(data)
+                            val detail = buildString {
+                                append(errType.ifEmpty { "anthropic_error" })
+                                parsedErr?.message?.takeIf { it.isNotBlank() }?.let { append(": ").append(it) }
+                            }
                             val mapped = when (errType) {
-                                "authentication_error", "permission_error" -> LlmError.Auth(errType)
-                                "rate_limit_error" -> LlmError.RateLimit(detail = errType)
-                                "overloaded_error" -> LlmError.ProviderUnavailable(errType)
-                                "invalid_request_error" -> LlmError.InvalidRequest(errType)
-                                else -> LlmError.ProviderUnavailable(errType.ifEmpty { "anthropic_error" })
+                                "authentication_error", "permission_error" -> LlmError.Auth(detail)
+                                "billing_error" -> LlmError.Quota(detail)
+                                "rate_limit_error" -> LlmError.RateLimit(detail = detail)
+                                "overloaded_error" -> LlmError.ProviderUnavailable(detail)
+                                "invalid_request_error", "request_too_large" -> LlmError.InvalidRequest(detail)
+                                else -> LlmError.ProviderUnavailable(detail)
                             }
                             terminated = true
                             send(InferenceEvent.Failed(mapped))
@@ -328,14 +351,15 @@ class AnthropicMessagesAdapter(
             request.temperature?.let { put("temperature", it) }
         }
 
-        // Keep the cached `system` block byte-stable across turns so Anthropic prompt caching hits on
-        // TOOLS -> SYSTEM -> HISTORY_PREFIX. Volatile per-turn suffixes move onto the latest user message
-        // (after the HISTORY_PREFIX cache breakpoint), or into an uncached trailing system block if no user
-        // message is present.
-        val lastUserIdx = request.messages.indexOfLast { it.role == LlmMessageRole.USER }
+        // Keep the cached `system` block and historical conversation turns byte-stable across multi-step tool
+        // loops so Anthropic prompt caching hits on TOOLS -> SYSTEM -> HISTORY_PREFIX. Volatile per-turn suffixes
+        // are ALWAYS attached strictly at the tail of the final user turn (never mutating an earlier USER message
+        // mid-tool-loop and never inside a `cache_control` block), or into an uncached trailing system block when
+        // there are no messages.
+        val hasMessages = request.messages.isNotEmpty()
         val (stableSystem, volatileSuffix) = PromptPrefixSplitter.splitVolatileSystemSuffix(request.systemPrompt)
-        val systemVolatileTail = if (lastUserIdx < 0) volatileSuffix else null
-        val userVolatilePrefix = if (lastUserIdx >= 0) volatileSuffix else null
+        val systemVolatileTail = if (!hasMessages) volatileSuffix else null
+        val tailVolatileSuffix = if (hasMessages) volatileSuffix else null
 
         if (!stableSystem.isNullOrBlank() || !systemVolatileTail.isNullOrBlank()) {
             val cacheSys = !stableSystem.isNullOrBlank() && CacheBreakpoint.SYSTEM in request.cachePlan && remainingBreakpoints > 0
@@ -431,12 +455,7 @@ class AnthropicMessagesAdapter(
                         LlmMessageRole.ASSISTANT -> "assistant"
                         LlmMessageRole.USER, LlmMessageRole.TOOL, LlmMessageRole.SYSTEM -> "user"
                     }
-                    val effectiveParts = if (idx == lastUserIdx && !userVolatilePrefix.isNullOrBlank()) {
-                        listOf(InferencePart.Text(userVolatilePrefix)) + msg.parts
-                    } else {
-                        msg.parts
-                    }
-                    val blocks = buildContentBlocks(effectiveParts, applyCacheControl = idx in breakpointIndices)
+                    val blocks = buildContentBlocks(msg.parts, applyCacheControl = idx in breakpointIndices)
                     if (blocks.isNotEmpty()) {
                         val last = merged.lastOrNull()
                         if (last != null && last.first == role) {
@@ -444,6 +463,17 @@ class AnthropicMessagesAdapter(
                         } else {
                             merged += role to blocks.toMutableList()
                         }
+                    }
+                }
+                // Append volatile context strictly at the tail (after final USER parts or after trailing tool_result
+                // blocks, and never tagged with cache_control) so historical KV-cache prefixes stay immutable.
+                if (!tailVolatileSuffix.isNullOrBlank()) {
+                    val volatileBlock = buildJsonObject { put("type", "text"); put("text", tailVolatileSuffix) }
+                    val last = merged.lastOrNull()
+                    if (last != null && last.first == "user") {
+                        last.second += volatileBlock
+                    } else {
+                        merged += "user" to mutableListOf(volatileBlock)
                     }
                 }
                 merged.forEach { (role, blocks) ->
@@ -457,7 +487,9 @@ class AnthropicMessagesAdapter(
         val raw = mutableListOf<JsonObject>()
         parts.forEach { part ->
             when (part) {
-                is InferencePart.Text -> raw += buildJsonObject { put("type", "text"); put("text", part.text) }
+                is InferencePart.Text -> if (part.text.isNotEmpty()) {
+                    raw += buildJsonObject { put("type", "text"); put("text", part.text) }
+                }
                 is InferencePart.ToolCall -> {
                     val inputObj = runCatching { json.parseToJsonElement(part.argsJson).jsonObject }
                         .getOrDefault(JsonObject(emptyMap()))
@@ -497,18 +529,33 @@ class AnthropicMessagesAdapter(
                             },
                         )
                     }
-                    part.extractedText != null -> raw += buildJsonObject { put("type", "text"); put("text", part.extractedText) }
+                    !part.extractedText.isNullOrEmpty() -> raw += buildJsonObject { put("type", "text"); put("text", part.extractedText) }
                 }
                 is InferencePart.ThinkingBlock -> raw += buildJsonObject {
                     put("type", "thinking")
                     put("thinking", part.thinking)
                     put("signature", part.signature)
                 }
-                is InferencePart.ReasoningSummary, is InferencePart.OpaqueReasoning -> Unit
+                is InferencePart.OpaqueReasoning -> {
+                    val obj = runCatching { json.parseToJsonElement(part.rawJson) as? JsonObject }.getOrNull()
+                    val redactedData = obj?.takeIf {
+                        it["type"]?.jsonPrimitive?.contentOrNull == "redacted_thinking"
+                    }?.get("data")?.jsonPrimitive?.contentOrNull
+                    if (!redactedData.isNullOrEmpty()) {
+                        raw += buildJsonObject {
+                            put("type", "redacted_thinking")
+                            put("data", redactedData)
+                        }
+                    }
+                }
+                is InferencePart.ReasoningSummary -> Unit
             }
         }
         if (applyCacheControl && raw.isNotEmpty()) {
-            val targetIdx = raw.indexOfLast { it["type"]?.jsonPrimitive?.contentOrNull != "thinking" }
+            val targetIdx = raw.indexOfLast {
+                val blockType = it["type"]?.jsonPrimitive?.contentOrNull
+                blockType != "thinking" && blockType != "redacted_thinking"
+            }
             if (targetIdx >= 0) {
                 raw[targetIdx] = JsonObject(raw[targetIdx] + ("cache_control" to EPHEMERAL_CACHE))
             }

@@ -24,18 +24,22 @@ object CostCalculator {
             return CostCalculation(costMicros = fallbackImageCost, estimated = true, priceVersion = priceVersion)
         }
         val uncachedIn = maxOf(0L, usage.inputTokens - usage.cachedInputTokens)
-        val tokenCost =
+        val inputTokenCost =
             mulDivRound(uncachedIn, pricing.inputMicrosPerMillion, ONE_MILLION) +
                 mulDivRound(usage.cachedInputTokens, pricing.cachedInputMicrosPerMillion, ONE_MILLION) +
-                mulDivRound(usage.cacheWriteTokens, pricing.cacheWriteMicrosPerMillion, ONE_MILLION) +
-                mulDivRound(usage.outputTokens, pricing.outputMicrosPerMillion, ONE_MILLION)
+                mulDivRound(usage.cacheWriteTokens, pricing.cacheWriteMicrosPerMillion, ONE_MILLION)
+        val outputTokenCost = mulDivRound(usage.outputTokens, pricing.outputMicrosPerMillion, ONE_MILLION)
+        val tokenCost = inputTokenCost + outputTokenCost
+        val audioInSec = usage.audioInputSeconds.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        val audioOutSec = usage.audioOutputSeconds.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
         val audioCost =
-            ((usage.audioInputSeconds / 60.0) * pricing.audioInputMicrosPerMinute).roundToLong() +
-                ((usage.audioOutputSeconds / 60.0) * pricing.audioOutputMicrosPerMinute).roundToLong()
+            ((audioInSec / 60.0) * pricing.audioInputMicrosPerMinute).roundToLong() +
+                ((audioOutSec / 60.0) * pricing.audioOutputMicrosPerMinute).roundToLong()
         val imgCount = usage.generatedImageCount.coerceAtLeast(0).toLong()
         val imageCost = if (imgCount > 0L) {
             val perImg = pricing.imageOutputMicrosPerImage.takeIf { it > 0L } ?: DEFAULT_GENERATED_IMAGE_MICROS
-            if (tokenCost >= imgCount * perImg / 2L) 0L else imgCount * perImg
+            // Compare only outputTokenCost (never input cost) so long prompts do not zero out generated image charges.
+            if (outputTokenCost >= imgCount * perImg / 2L) 0L else imgCount * perImg
         } else {
             0L
         }

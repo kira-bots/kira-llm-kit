@@ -2,11 +2,13 @@ package dev.kira.llm.core
 
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.ChannelResult
 import kotlinx.coroutines.channels.produce
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 
 /**
  * How long a reply stream may go without a single event before Kira treats the provider as stalled: long enough for a
@@ -26,12 +28,16 @@ const val STREAM_IDLE_DETAIL = "stream_idle"
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 fun Flow<InferenceEvent>.failWhenIdle(idleMillis: Long = STREAM_IDLE_MILLIS): Flow<InferenceEvent> {
+    require(idleMillis > 0L) { "idleMillis must be positive" }
     val upstream = this
     return flow {
         coroutineScope {
             val events = produce { upstream.collect { send(it) } }
             while (true) {
-                val next = withTimeoutOrNull(idleMillis) { events.receiveCatching() }
+                val next: ChannelResult<InferenceEvent>? = select {
+                    events.onReceiveCatching { it }
+                    onTimeout(idleMillis) { null }
+                }
                 if (next == null) {
                     events.cancel()
                     emit(InferenceEvent.Failed(LlmError.Network(STREAM_IDLE_DETAIL)))
